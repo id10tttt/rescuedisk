@@ -120,8 +120,9 @@ fn read_btrfs_extents_bytes(
         if seg.file_offset as usize >= target {
             break;
         }
-        let raw = if let Some(inline) = &seg.inline_data {
-            inline.clone()
+        let (decoded, slice_start) = if let Some(inline) = &seg.inline_data {
+            let dec = decompress_btrfs_bytes(inline, seg.compression).unwrap_or_else(|_| inline.clone());
+            (dec, seg.extent_offset as usize)
         } else if seg.disk_offset == 0 {
             // Sparse hole — already zero-filled in `out`
             continue;
@@ -130,12 +131,21 @@ fn read_btrfs_extents_bytes(
                 file_opt = Some(File::open(source_path)?);
             }
             let f = file_opt.as_mut().unwrap();
-            let to_read = (seg.disk_len as usize).min(64 * 1024 * 1024);
-            read_aligned_range(f, seg.disk_offset, to_read)?
+            if seg.compression == 0 {
+                // Uncompressed regular extent: seek directly to `disk_offset + extent_offset`
+                let read_off = seg.disk_offset.saturating_add(seg.extent_offset);
+                let to_read = (seg.num_bytes as usize).min(target.saturating_sub(seg.file_offset as usize));
+                let raw = read_aligned_range(f, read_off, to_read)?;
+                (raw, 0usize)
+            } else {
+                let to_read = (seg.disk_len as usize).min(64 * 1024 * 1024);
+                let raw = read_aligned_range(f, seg.disk_offset, to_read)?;
+                let dec = decompress_btrfs_bytes(&raw, seg.compression).unwrap_or(raw);
+                (dec, seg.extent_offset as usize)
+            }
         };
 
-        let decoded = decompress_btrfs_bytes(&raw, seg.compression).unwrap_or(raw);
-        let start_in_dec = (seg.extent_offset as usize).min(decoded.len());
+        let start_in_dec = slice_start.min(decoded.len());
         let avail_in_dec = decoded.len().saturating_sub(start_in_dec);
         let seg_len = (seg.num_bytes as usize).min(avail_in_dec);
         let dst_start = seg.file_offset as usize;

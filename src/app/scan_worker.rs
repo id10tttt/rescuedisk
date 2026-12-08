@@ -219,6 +219,7 @@ impl RescueDiskApp {
                                         scan_btrfs_directory_deleted_with_diag(
                                             &dev_path,
                                             Some(&mount_point),
+                                            Some(&dir),
                                             &rel_dir,
                                             None,
                                             cur_id,

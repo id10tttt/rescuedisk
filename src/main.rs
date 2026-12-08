@@ -125,6 +125,7 @@ fn run_cli_dir_verification(dir: &std::path::Path) {
         let (btrfs_items, bdiag) = btrfs::scan_btrfs_directory_deleted_with_diag(
             &dev_path,
             Some(&mount_point),
+            Some(dir),
             &rel_dir,
             None,
             100,
@@ -1149,6 +1150,7 @@ NAME="sdb1" PATH="/dev/sdb1" SIZE="32000000000" FSTYPE="vfat" MOUNTPOINT="/media
         let (found, diag) = btrfs::scan_btrfs_directory_deleted_with_diag(
             &img_path,
             None,
+            None,
             "/jx/Documents",
             Some(256),
             1,
@@ -1169,6 +1171,7 @@ NAME="sdb1" PATH="/dev/sdb1" SIZE="32000000000" FSTYPE="vfat" MOUNTPOINT="/media
         std::fs::write(&img_path, &img).unwrap();
         let (found_wiped, _) = btrfs::scan_btrfs_directory_deleted_with_diag(
             &img_path,
+            None,
             None,
             "/jx/Documents",
             Some(256),
