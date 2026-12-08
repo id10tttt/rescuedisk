@@ -58,6 +58,7 @@ pub fn method_label(m: RecoveryMethod, lang: Language) -> &'static str {
         RecoveryMethod::DeletedExFat => tr(lang, "exFAT 已删除", "exFAT Deleted"),
         RecoveryMethod::DeletedNtfs => tr(lang, "NTFS $MFT", "NTFS $MFT"),
         RecoveryMethod::DeletedExt => tr(lang, "ext2/3/4 节点", "ext2/3/4 Inode"),
+        RecoveryMethod::DeletedBtrfs => tr(lang, "Btrfs CoW 历史树", "Btrfs CoW Tree"),
         RecoveryMethod::CarvedSignature => tr(lang, "原始特征雕刻", "Carved (Raw)"),
         RecoveryMethod::TrashItem => tr(lang, "废纸篓 / 回收站", "Trash / Bin"),
         RecoveryMethod::OrphanedTemp => tr(lang, "临时 / 备份", "Temp / Backup"),

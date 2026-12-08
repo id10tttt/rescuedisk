@@ -78,7 +78,75 @@ pub fn read_preview_bytes(item: &RecoveredFile, max_bytes: usize) -> std::io::Re
             }
             Ok(out)
         }
+        DataLocation::BtrfsExtents {
+            source_path,
+            segments,
+            exact_size,
+        } => read_btrfs_extents_bytes(source_path, segments, *exact_size, max_bytes),
     }
+}
+
+fn decompress_btrfs_bytes(raw: &[u8], compression: u8) -> std::io::Result<Vec<u8>> {
+    match compression {
+        0 => Ok(raw.to_vec()),
+        1 => {
+            let mut decoder = flate2::read::ZlibDecoder::new(raw);
+            let mut out = Vec::new();
+            decoder.read_to_end(&mut out)?;
+            Ok(out)
+        }
+        3 => {
+            let mut decoder = ruzstd::StreamingDecoder::new(raw)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{e}")))?;
+            let mut out = Vec::new();
+            decoder.read_to_end(&mut out)?;
+            Ok(out)
+        }
+        _ => Ok(raw.to_vec()),
+    }
+}
+
+fn read_btrfs_extents_bytes(
+    source_path: &Path,
+    segments: &[crate::model::BtrfsExtentSegment],
+    exact_size: u64,
+    max_bytes: usize,
+) -> std::io::Result<Vec<u8>> {
+    let target = (exact_size as usize).min(max_bytes);
+    let mut out = vec![0u8; target];
+    let mut file_opt: Option<File> = None;
+
+    for seg in segments {
+        if seg.file_offset as usize >= target {
+            break;
+        }
+        let raw = if let Some(inline) = &seg.inline_data {
+            inline.clone()
+        } else if seg.disk_offset == 0 {
+            // Sparse hole — already zero-filled in `out`
+            continue;
+        } else {
+            if file_opt.is_none() {
+                file_opt = Some(File::open(source_path)?);
+            }
+            let f = file_opt.as_mut().unwrap();
+            let to_read = (seg.disk_len as usize).min(64 * 1024 * 1024);
+            read_aligned_range(f, seg.disk_offset, to_read)?
+        };
+
+        let decoded = decompress_btrfs_bytes(&raw, seg.compression).unwrap_or(raw);
+        let start_in_dec = (seg.extent_offset as usize).min(decoded.len());
+        let avail_in_dec = decoded.len().saturating_sub(start_in_dec);
+        let seg_len = (seg.num_bytes as usize).min(avail_in_dec);
+        let dst_start = seg.file_offset as usize;
+        let copy_len = seg_len.min(target.saturating_sub(dst_start));
+        if copy_len > 0 {
+            out[dst_start..dst_start + copy_len]
+                .copy_from_slice(&decoded[start_in_dec..start_in_dec + copy_len]);
+        }
+    }
+
+    Ok(out)
 }
 
 /// Recover all selected files to `dest_dir`, avoiding collisions and source overwrites.
@@ -264,6 +332,16 @@ fn write_recovered_item(item: &RecoveredFile, dest: &Path) -> std::io::Result<u6
                 }
             }
             total_written
+        }
+        DataLocation::BtrfsExtents {
+            source_path,
+            segments,
+            exact_size,
+        } => {
+            let max_cap = (*exact_size).min(512 * 1024 * 1024) as usize;
+            let bytes = read_btrfs_extents_bytes(source_path, segments, *exact_size, max_cap)?;
+            fs::write(dest, &bytes)?;
+            bytes.len() as u64
         }
     };
 

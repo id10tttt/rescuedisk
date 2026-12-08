@@ -1023,6 +1023,7 @@ impl RescueDiskApp {
                                 | RecoveryMethod::DeletedExFat
                                 | RecoveryMethod::DeletedNtfs
                                 | RecoveryMethod::DeletedExt
+                                | RecoveryMethod::DeletedBtrfs
                         ) {
                             return false;
                         }

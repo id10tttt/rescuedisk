@@ -50,6 +50,7 @@ pub enum RecoveryMethod {
     DeletedExFat,
     DeletedNtfs,
     DeletedExt,
+    DeletedBtrfs,
     CarvedSignature,
     TrashItem,
     OrphanedTemp,
@@ -63,6 +64,7 @@ impl RecoveryMethod {
             RecoveryMethod::DeletedExFat => "exFAT Deleted",
             RecoveryMethod::DeletedNtfs => "NTFS $MFT",
             RecoveryMethod::DeletedExt => "ext2/3/4 Inode",
+            RecoveryMethod::DeletedBtrfs => "Btrfs CoW Tree",
             RecoveryMethod::CarvedSignature => "Carved (Raw)",
             RecoveryMethod::TrashItem => "Trash / Bin",
             RecoveryMethod::OrphanedTemp => "Temp / Backup",
@@ -90,6 +92,17 @@ impl Integrity {
 }
 
 #[derive(Debug, Clone)]
+pub struct BtrfsExtentSegment {
+    pub file_offset: u64,
+    pub disk_offset: u64,
+    pub disk_len: u64,
+    pub extent_offset: u64,
+    pub num_bytes: u64,
+    pub compression: u8, // 0 = none, 1 = zlib, 2 = lzo, 3 = zstd
+    pub inline_data: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone)]
 pub enum DataLocation {
     /// Raw byte range in a disk device or disk image file
     RawOffset {
@@ -101,6 +114,12 @@ pub enum DataLocation {
     FatClusters {
         source_path: PathBuf,
         clusters: Vec<(u64, u64)>, // (byte_offset, byte_len)
+        exact_size: u64,
+    },
+    /// Btrfs Copy-on-Write file extents (inline or regular, uncompressed / zlib / zstd)
+    BtrfsExtents {
+        source_path: PathBuf,
+        segments: Vec<BtrfsExtentSegment>,
         exact_size: u64,
     },
     /// Resident bytes directly extracted (e.g. small NTFS $MFT resident file)

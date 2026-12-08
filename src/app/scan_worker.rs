@@ -1,4 +1,5 @@
 use super::{RescueDiskApp, SharedScanState, WorkspaceTab};
+use crate::btrfs::scan_btrfs_directory_deleted_with_diag;
 use crate::carver::{carve_signatures, CarveConfig};
 use crate::disk::{detect_fs_type_for_path, get_block_device_size, resolve_volume_for_path};
 use crate::fs_scanner::{
@@ -166,12 +167,18 @@ impl RescueDiskApp {
                                     drop(f);
                                     #[cfg(target_os = "linux")]
                                     {
-                                        // Flush dirty page cache / jbd2 journal commits to the block device
-                                        // so immediately-deleted files are visible when reading raw sectors.
-                                        let _ = std::process::Command::new("sync")
-                                            .arg("-f")
-                                            .arg(&dir)
-                                            .output();
+                                        // Only flush dirty ext4 journal commits; skip on Btrfs so we
+                                        // never write new CoW metadata nodes that could overwrite old ones!
+                                        let is_btrfs_fs = fs_type_detected
+                                            .as_deref()
+                                            .map(|s| s.eq_ignore_ascii_case("btrfs"))
+                                            .unwrap_or(false);
+                                        if !is_btrfs_fs {
+                                            let _ = std::process::Command::new("sync")
+                                                .arg("-f")
+                                                .arg(&dir)
+                                                .output();
+                                        }
                                     }
                                     {
                                         let mut g = state.lock().unwrap();
@@ -179,8 +186,8 @@ impl RescueDiskApp {
                                             "{} {}...",
                                             tr(
                                                 lang,
-                                                "正在检索目标目录对应的文件系统删除记录与未分配块:",
-                                                "Checking filesystem metadata, journal & unallocated blocks for:"
+                                                "正在检索目标目录对应的文件系统删除记录与历史树:",
+                                                "Checking filesystem metadata, CoW history & unallocated blocks for:"
                                             ),
                                             dir.display()
                                         );
@@ -208,10 +215,12 @@ impl RescueDiskApp {
                                         .unwrap_or_else(|| "/".to_string());
 
                                     let mut cur_id = next_id;
-                                    let (ext4_items, ext4_diag) =
-                                        scan_ext4_directory_deleted_with_diag(
+                                    let (btrfs_items, btrfs_diag) =
+                                        scan_btrfs_directory_deleted_with_diag(
                                             &dev_path,
+                                            Some(&mount_point),
                                             &rel_dir,
+                                            None,
                                             cur_id,
                                             &stop,
                                             |item| {
@@ -223,13 +232,69 @@ impl RescueDiskApp {
                                                 ctx_clone.request_repaint();
                                             },
                                         );
-                                    if let Some(last) = ext4_items.last() {
+                                    if let Some(last) = btrfs_items.last() {
                                         cur_id = cur_id.max(last.id + 1);
                                     }
 
-                                    // For non-ext4 volumes (FAT32 / exFAT / NTFS mounted on Linux/macOS/Windows),
+                                    let mut handled_fs = btrfs_diag.is_btrfs;
+                                    if btrfs_diag.is_btrfs {
+                                        let mut g = state.lock().unwrap();
+                                        g.progress.diagnostic_note = Some(format!(
+                                            "{} (btrfs subvol={} | {}: {} | {}: {} | {}: {})",
+                                            tr(
+                                                lang,
+                                                "Btrfs CoW 历史树诊断完成",
+                                                "Btrfs CoW history scan complete"
+                                            ),
+                                            btrfs_diag.subvol_id,
+                                            tr(lang, "元数据块组", "Meta chunks"),
+                                            btrfs_diag.metadata_chunks,
+                                            tr(lang, "已扫叶子节点", "Leaves"),
+                                            btrfs_diag.metadata_leaves_scanned,
+                                            tr(lang, "历史删除项", "Deleted entries"),
+                                            btrfs_diag.deleted_entries_found
+                                        ));
+                                    }
+
+                                    if !handled_fs {
+                                        let (ext4_items, ext4_diag) =
+                                            scan_ext4_directory_deleted_with_diag(
+                                                &dev_path,
+                                                &rel_dir,
+                                                cur_id,
+                                                &stop,
+                                                |item| {
+                                                    let mut g = state.lock().unwrap();
+                                                    g.files.push(item);
+                                                    g.progress.files_found = g.files.len();
+                                                    g.progress.elapsed_secs =
+                                                        start.elapsed().as_secs_f64();
+                                                    ctx_clone.request_repaint();
+                                                },
+                                            );
+                                        if let Some(last) = ext4_items.last() {
+                                            cur_id = cur_id.max(last.id + 1);
+                                        }
+                                        if ext4_diag.is_ext4 {
+                                            handled_fs = true;
+                                            let mut g = state.lock().unwrap();
+                                            g.progress.diagnostic_note = Some(format!(
+                                                "{} (ext4 {} | {}: {} | {}: {} | {}: {})",
+                                                tr(lang, "ext4 底层诊断完成", "ext4 low-level scan"),
+                                                dev_path.display(),
+                                                tr(lang, "目录残余", "Dir slack"),
+                                                ext4_diag.slack_entries_found,
+                                                tr(lang, "日志事务", "Journal tx"),
+                                                ext4_diag.journal_descriptors_replayed,
+                                                tr(lang, "已扫空闲块", "Free blocks"),
+                                                ext4_diag.unallocated_blocks_scanned
+                                            ));
+                                        }
+                                    }
+
+                                    // For non-Btrfs/non-ext4 volumes (FAT32 / exFAT / NTFS),
                                     // scan filesystem tables and filter to the target folder.
-                                    if !ext4_diag.is_ext4 {
+                                    if !handled_fs {
                                         let _ = scan_filesystem_deleted(
                                             &dev_path,
                                             cur_id,
@@ -255,43 +320,29 @@ impl RescueDiskApp {
                                                 }
                                             },
                                         );
-                                    }
 
-                                    // Build concise diagnostic note if no files were found or FS is non-ext4
-                                    let found_so_far = state.lock().unwrap().files.len();
-                                    if ext4_diag.is_ext4 {
-                                        let mut g = state.lock().unwrap();
-                                        g.progress.diagnostic_note = Some(format!(
-                                            "{} (ext4 {} | {}: {} | {}: {} | {}: {})",
-                                            tr(lang, "ext4 底层诊断完成", "ext4 low-level scan"),
-                                            dev_path.display(),
-                                            tr(lang, "目录残余", "Dir slack"),
-                                            ext4_diag.slack_entries_found,
-                                            tr(lang, "日志事务", "Journal tx"),
-                                            ext4_diag.journal_descriptors_replayed,
-                                            tr(lang, "已扫空闲块", "Free blocks"),
-                                            ext4_diag.unallocated_blocks_scanned
-                                        ));
-                                    } else if found_so_far == 0 {
-                                        let fs_label = fs_type_detected
-                                            .as_deref()
-                                            .unwrap_or("unknown");
-                                        let mut g = state.lock().unwrap();
-                                        g.progress.diagnostic_note = Some(format!(
-                                            "{} ({} / {}). {}",
-                                            tr(
-                                                lang,
-                                                "当前卷文件系统暂不支持目录级快速元数据恢复",
-                                                "Folder-level fast metadata recovery is not supported for this filesystem"
-                                            ),
-                                            fs_label,
-                                            dev_path.display(),
-                                            tr(
-                                                lang,
-                                                "请点击「深度扫描所在卷 (全盘 RAW 雕刻)」从底层扇区恢复已删除文件。",
-                                                "Click 'Deep Scan Volume (RAW)' to carve deleted files directly from raw sectors."
-                                            )
-                                        ));
+                                        let found_so_far = state.lock().unwrap().files.len();
+                                        if found_so_far == 0 {
+                                            let fs_label = fs_type_detected
+                                                .as_deref()
+                                                .unwrap_or("unknown");
+                                            let mut g = state.lock().unwrap();
+                                            g.progress.diagnostic_note = Some(format!(
+                                                "{} ({} / {}). {}",
+                                                tr(
+                                                    lang,
+                                                    "当前卷文件系统暂不支持目录级快速元数据恢复",
+                                                    "Folder-level fast metadata recovery is not supported for this filesystem"
+                                                ),
+                                                fs_label,
+                                                dev_path.display(),
+                                                tr(
+                                                    lang,
+                                                    "请点击「深度扫描所在卷 (全盘 RAW 雕刻)」从底层扇区恢复已删除文件。",
+                                                    "Click 'Deep Scan Volume (RAW)' to carve deleted files directly from raw sectors."
+                                                )
+                                            ));
+                                        }
                                     }
                                 }
                             }

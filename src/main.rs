@@ -1,4 +1,5 @@
 mod app;
+mod btrfs;
 mod carver;
 mod disk;
 mod fs_scanner;
@@ -26,6 +27,11 @@ fn main() -> eframe::Result<()> {
         let source = args.get(pos + 1).expect("Usage: --scan-cli <source> [dest_dir]");
         let dest = args.get(pos + 2).map(std::path::PathBuf::from);
         run_cli_verification(std::path::Path::new(source), dest.as_deref());
+        return Ok(());
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--scan-dir-cli") {
+        let dir = args.get(pos + 1).expect("Usage: --scan-dir-cli <dir>");
+        run_cli_dir_verification(std::path::Path::new(dir));
         return Ok(());
     }
 
@@ -81,6 +87,91 @@ fn run_cli_verification(source: &std::path::Path, dest: Option<&std::path::Path>
             report.total_bytes,
             report.failed.len()
         );
+    }
+}
+
+fn run_cli_dir_verification(dir: &std::path::Path) {
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let fs_type = disk::detect_fs_type_for_path(dir).unwrap_or_else(|| "unknown".to_string());
+    println!("Directory: {} (fs={})", dir.display(), fs_type);
+    let trash_items = fs_scanner::scan_directory_deleted(dir, 1, &stop, |_| {});
+    println!("Trash/Temp found: {}", trash_items.len());
+    if let Some((dev_str, mount_point)) = disk::resolve_volume_for_path(dir) {
+        let dev_path = std::path::PathBuf::from(&dev_str);
+        let canon_dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        let canon_mount = mount_point
+            .canonicalize()
+            .unwrap_or_else(|_| mount_point.clone());
+        let rel_dir = canon_dir
+            .strip_prefix(&canon_mount)
+            .ok()
+            .map(|p| {
+                let s = p.to_string_lossy().replace('\\', "/");
+                let trimmed = s.trim_matches('/');
+                if trimmed.is_empty() {
+                    "/".to_string()
+                } else {
+                    format!("/{}", trimmed)
+                }
+            })
+            .unwrap_or_else(|| "/".to_string());
+        println!(
+            "Volume: {} mounted at {} (rel_dir={})",
+            dev_path.display(),
+            mount_point.display(),
+            rel_dir
+        );
+        let (btrfs_items, bdiag) = btrfs::scan_btrfs_directory_deleted_with_diag(
+            &dev_path,
+            Some(&mount_point),
+            &rel_dir,
+            None,
+            100,
+            &stop,
+            |_| {},
+        );
+        if bdiag.is_btrfs {
+            println!(
+                "Btrfs diag: subvol={} dir_resolved={} target_ino={} meta_chunks={} leaves={} backups={} deleted={}",
+                bdiag.subvol_id,
+                bdiag.dir_resolved,
+                bdiag.target_dir_ino,
+                bdiag.metadata_chunks,
+                bdiag.metadata_leaves_scanned,
+                bdiag.backup_roots_checked,
+                bdiag.deleted_entries_found
+            );
+            for f in btrfs_items.iter().take(40) {
+                println!(
+                    "  [BTRFS] {} ({} bytes) path={} | {}",
+                    f.name, f.size, f.original_path, f.signature_info
+                );
+            }
+            println!("Total Btrfs recovered items: {}", btrfs_items.len());
+        } else {
+            let (ext_items, ediag) = fs_scanner::scan_ext4_directory_deleted_with_diag(
+                &dev_path,
+                &rel_dir,
+                100,
+                &stop,
+                |_| {},
+            );
+            println!(
+                "ext4 diag: is_ext4={} dir_resolved={} slack={} journal_tx={} free_blks={} found={}",
+                ediag.is_ext4,
+                ediag.dir_resolved,
+                ediag.slack_entries_found,
+                ediag.journal_descriptors_replayed,
+                ediag.unallocated_blocks_scanned,
+                ext_items.len()
+            );
+            for f in ext_items.iter().take(40) {
+                println!(
+                    "  [EXT4] {} ({} bytes) path={} | {}",
+                    f.name, f.size, f.original_path, f.signature_info
+                );
+            }
+        }
     }
 }
 
@@ -890,5 +981,184 @@ NAME="sdb1" PATH="/dev/sdb1" SIZE="32000000000" FSTYPE="vfat" MOUNTPOINT="/media
             .expect("Relative Path= in .trashinfo should be recovered");
         assert!(item.original_path.ends_with("Docs/memo.txt"));
         assert_eq!(item.modified_time.as_deref(), Some("2026-12-08T10:00:00"));
+    }
+
+    #[test]
+    fn test_btrfs_cow_deleted_file_and_zlib_decompression() {
+        use flate2::write::ZlibEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        // Build a minimal synthetic Btrfs image with:
+        // - Superblock at 0x10000 (nodesize=16384), sys_chunk_array mapping:
+        //   - logical 0x20000..0x60000 (METADATA, 256KB) -> physical 0x20000
+        //   - logical 0x100000..0x140000 (DATA, 256KB) -> physical 0x60000
+        // - Chunk Tree leaf at 0x20000 (lists both METADATA and DATA chunks)
+        // - Root Tree leaf at 0x24000 (subvol 256 -> cur_fs_root 0x28000)
+        // - Current FS_TREE leaf at 0x28000 (owner=256, gen=20):
+        //   - dir 256 ("/") -> "jx" (257)
+        //   - dir 257 ("/jx") -> "Documents" (258)
+        //   - dir 258 ("/jx/Documents") -> live "keep.txt" (300)
+        // - Old-generation CoW FS_TREE leaf at 0x2C000 (owner=256, gen=18, unreferenced by current root!):
+        //   - dir 258 ("/jx/Documents") -> deleted "secret_btrfs.txt" (301)
+        //   - inode 301 (INODE_ITEM size=payload.len())
+        //   - extent 301 (EXTENT_DATA REG, zlib-compressed at logical 0x100000 -> physical 0x60000)
+        let dir = tempfile::tempdir().unwrap();
+        let img_path = dir.path().join("btrfs_cow.img");
+        let ns = 16384usize;
+        let mut img = vec![0u8; 0x80000]; // 512 KB
+
+        let fsid: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+
+        // Helper to build a chunk item payload (80 bytes for 1 stripe)
+        let make_chunk_item = |length: u64, chunk_type: u64, phys: u64| -> Vec<u8> {
+            let mut c = vec![0u8; 80];
+            c[0..8].copy_from_slice(&length.to_le_bytes());
+            c[24..32].copy_from_slice(&chunk_type.to_le_bytes());
+            c[44..46].copy_from_slice(&1u16.to_le_bytes()); // num_stripes = 1
+            c[48..56].copy_from_slice(&1u64.to_le_bytes()); // devid = 1
+            c[56..64].copy_from_slice(&phys.to_le_bytes()); // physical offset
+            c
+        };
+
+        // Helper to build a Btrfs leaf node from (objectid, ty, offset, data) items
+        let write_leaf = |img: &mut [u8], phys: usize, logical: u64, owner: u64, gen: u64, items: &[(u64, u8, u64, Vec<u8>)]| {
+            let leaf = &mut img[phys..phys + ns];
+            leaf[0x20..0x30].copy_from_slice(&fsid);
+            leaf[0x30..0x38].copy_from_slice(&logical.to_le_bytes());
+            leaf[0x50..0x58].copy_from_slice(&gen.to_le_bytes());
+            leaf[0x58..0x60].copy_from_slice(&owner.to_le_bytes());
+            leaf[0x60..0x64].copy_from_slice(&(items.len() as u32).to_le_bytes());
+            leaf[0x64] = 0; // level 0 (leaf)
+
+            let mut data_tail = ns - 101;
+            for (idx, (obj, ty, off, data)) in items.iter().enumerate() {
+                data_tail -= data.len();
+                let hdr_off = 101 + idx * 25;
+                leaf[hdr_off..hdr_off + 8].copy_from_slice(&obj.to_le_bytes());
+                leaf[hdr_off + 8] = *ty;
+                leaf[hdr_off + 9..hdr_off + 17].copy_from_slice(&off.to_le_bytes());
+                leaf[hdr_off + 17..hdr_off + 21].copy_from_slice(&(data_tail as u32).to_le_bytes());
+                leaf[hdr_off + 21..hdr_off + 25].copy_from_slice(&(data.len() as u32).to_le_bytes());
+                leaf[101 + data_tail..101 + data_tail + data.len()].copy_from_slice(data);
+            }
+        };
+
+        let make_dir_item = |child_ino: u64, ftype: u8, name: &str| -> Vec<u8> {
+            let mut d = vec![0u8; 30 + name.len()];
+            d[0..8].copy_from_slice(&child_ino.to_le_bytes());
+            d[8] = 1; // INODE_ITEM_KEY
+            d[27..29].copy_from_slice(&(name.len() as u16).to_le_bytes());
+            d[29] = ftype;
+            d[30..].copy_from_slice(name.as_bytes());
+            d
+        };
+
+        // Superblock at 0x10000
+        let sb = &mut img[0x10000..0x11000];
+        sb[0x20..0x30].copy_from_slice(&fsid);
+        sb[0x40..0x48].copy_from_slice(b"_BHRfS_M");
+        sb[0x48..0x50].copy_from_slice(&20u64.to_le_bytes()); // generation
+        sb[0x50..0x58].copy_from_slice(&0x24000u64.to_le_bytes()); // root (ROOT_TREE)
+        sb[0x58..0x60].copy_from_slice(&0x20000u64.to_le_bytes()); // chunk_root
+        sb[0x90..0x94].copy_from_slice(&4096u32.to_le_bytes()); // sectorsize
+        sb[0x94..0x98].copy_from_slice(&(ns as u32).to_le_bytes()); // nodesize
+
+        // sys_chunk_array at 0x32B: map logical 0x20000 (METADATA|SYSTEM = 0x06, len 0x40000) -> phys 0x20000
+        let sys_chunk = make_chunk_item(0x40000, 0x06, 0x20000);
+        let arr_size = 17 + sys_chunk.len();
+        sb[0xA0..0xA4].copy_from_slice(&(arr_size as u32).to_le_bytes());
+        let p = 0x32Busize;
+        sb[p..p + 8].copy_from_slice(&256u64.to_le_bytes());
+        sb[p + 8] = 228; // BTRFS_CHUNK_ITEM_KEY
+        sb[p + 9..p + 17].copy_from_slice(&0x20000u64.to_le_bytes());
+        sb[p + 17..p + 17 + sys_chunk.len()].copy_from_slice(&sys_chunk);
+
+        // Chunk Tree leaf at 0x20000: METADATA chunk (0x20000) + DATA chunk (0x100000 -> phys 0x60000)
+        write_leaf(
+            &mut img,
+            0x20000,
+            0x20000,
+            3,
+            20,
+            &[
+                (256, 228, 0x20000, make_chunk_item(0x40000, 0x04, 0x20000)),
+                (256, 228, 0x100000, make_chunk_item(0x20000, 0x01, 0x60000)),
+            ],
+        );
+
+        // Root Tree leaf at 0x24000: subvol 256 -> bytenr 0x28000, root_dirid 256
+        let mut root_item = vec![0u8; 240];
+        root_item[168..176].copy_from_slice(&256u64.to_le_bytes());
+        root_item[176..184].copy_from_slice(&0x28000u64.to_le_bytes());
+        write_leaf(&mut img, 0x24000, 0x24000, 1, 20, &[(256, 132, 0, root_item)]);
+
+        // Current FS_TREE leaf at 0x28000 (owner=256, gen=20): /jx/Documents/keep.txt
+        write_leaf(
+            &mut img,
+            0x28000,
+            0x28000,
+            256,
+            20,
+            &[
+                (256, 96, 2, make_dir_item(257, 2, "jx")),
+                (257, 96, 2, make_dir_item(258, 2, "Documents")),
+                (258, 96, 2, make_dir_item(300, 1, "keep.txt")),
+            ],
+        );
+
+        // Compress deleted file payload with zlib (compression=1) and place at DATA phys 0x60000
+        let payload = b"Recovered from Btrfs CoW old-generation leaf with zlib compression!";
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(payload).unwrap();
+        let compressed = enc.finish().unwrap();
+        img[0x60000..0x60000 + compressed.len()].copy_from_slice(&compressed);
+
+        // Old-generation CoW leaf at 0x2C000 (owner=256, gen=18): deleted "secret_btrfs.txt" (ino 301)
+        let mut inode_item = vec![0u8; 160];
+        inode_item[16..24].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+        inode_item[128..136].copy_from_slice(&1765180000u64.to_le_bytes());
+
+        let mut ext_item = vec![0u8; 53];
+        ext_item[0..8].copy_from_slice(&18u64.to_le_bytes()); // generation
+        ext_item[8..16].copy_from_slice(&(payload.len() as u64).to_le_bytes()); // ram_bytes
+        ext_item[16] = 1; // zlib compression
+        ext_item[20] = 1; // BTRFS_FILE_EXTENT_REG
+        ext_item[21..29].copy_from_slice(&0x100000u64.to_le_bytes()); // disk_bytenr (logical)
+        ext_item[29..37].copy_from_slice(&(compressed.len() as u64).to_le_bytes()); // disk_num_bytes
+        ext_item[37..45].copy_from_slice(&0u64.to_le_bytes()); // extent_offset
+        ext_item[45..53].copy_from_slice(&(payload.len() as u64).to_le_bytes()); // num_bytes
+
+        write_leaf(
+            &mut img,
+            0x2C000,
+            0x2C000,
+            256,
+            18,
+            &[
+                (258, 96, 3, make_dir_item(301, 1, "secret_btrfs.txt")),
+                (301, 1, 0, inode_item),
+                (301, 108, 0, ext_item),
+            ],
+        );
+
+        std::fs::write(&img_path, &img).unwrap();
+
+        let stop = AtomicBool::new(false);
+        let (found, diag) = btrfs::scan_btrfs_directory_deleted_with_diag(
+            &img_path,
+            None,
+            "/jx/Documents",
+            Some(256),
+            1,
+            &stop,
+            |_| {},
+        );
+        assert!(diag.is_btrfs && diag.dir_resolved);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "secret_btrfs.txt");
+        assert_eq!(found[0].original_path, "/jx/Documents/secret_btrfs.txt");
+        let recovered_bytes = read_preview_bytes(&found[0], 256).unwrap();
+        assert_eq!(&recovered_bytes, payload);
     }
 }
