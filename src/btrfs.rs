@@ -32,8 +32,10 @@ const BTRFS_FILE_EXTENT_REG: u8 = 1;
 pub struct BtrfsScanDiagnostics {
     pub is_btrfs: bool,
     pub subvol_id: u64,
+    pub cur_fs_root: u64,
     pub dir_resolved: bool,
     pub target_dir_ino: u64,
+    pub total_chunks: usize,
     pub metadata_chunks: usize,
     pub metadata_leaves_scanned: usize,
     pub backup_roots_checked: usize,
@@ -218,46 +220,27 @@ where
     chunks.sort();
 
     let meta_chunks = chunks.metadata_chunks();
+    diag.total_chunks = chunks.entries.len();
     diag.metadata_chunks = meta_chunks.len();
 
-    // 2. Resolve subvolume ID & current FS_TREE root
+    // 2. Resolve subvolume ID & current FS_TREE root (best-effort — never abort Stage 2 if unavailable!)
     let subvol_id = subvol_id_override
         .or_else(|| mount_point.and_then(detect_btrfs_subvol_id))
         .unwrap_or(BTRFS_FS_TREE_OBJECTID);
     diag.subvol_id = subvol_id;
 
-    let Some((cur_fs_root, root_dirid)) =
-        find_subvol_root(&mut file, &sb, &chunks, sb.root, subvol_id)
-    else {
-        return (results, diag);
-    };
+    let subvol_root_opt = find_subvol_root(&mut file, &sb, &chunks, sb.root, subvol_id);
+    if let Some((r, _)) = subvol_root_opt {
+        diag.cur_fs_root = r;
+    }
 
-    // 3. Resolve target directory inode (e.g. `/jx/Documents`)
-    let Some(target_dir_ino) =
-        resolve_btrfs_dir_inode(&mut file, &sb, &chunks, cur_fs_root, root_dirid, rel_dir)
-    else {
-        return (results, diag);
-    };
-    diag.dir_resolved = true;
-    diag.target_dir_ino = target_dir_ino;
-
-    // 4. Collect directory tree (up to depth 4) & live filenames/inodes.
-    //    When `live_dir_path` is mounted, read the REAL live VFS state via `std::fs::read_dir`
-    //    so files just deleted in an uncommitted Btrfs transaction (`commit=30s`) are NOT
-    //    mistakenly marked as live when they still appear in on-disk `cur_fs_root`!
+    // 3. Collect real live VFS tree first (gives exact `target_dir_ino` + live files/inodes immediately!)
     let base_rel = if rel_dir.is_empty() { "/" } else { rel_dir };
     let mut target_dir_map: HashMap<u64, String> = HashMap::new();
     let mut live_names: HashSet<(u64, String)> = HashSet::new();
     let mut live_inos: HashSet<u64> = HashSet::new();
 
-    // Track deleted entries: (child_ino, name) -> (parent_rel, best_generation)
-    let mut deleted_map: HashMap<(u64, String), (String, u64)> = HashMap::new();
-    // Track inode metadata: ino -> (size, mtime_sec, generation)
-    let mut inode_meta: HashMap<u64, (u64, u64, u64)> = HashMap::new();
-    // Track extents: (ino, file_offset) -> (generation, BtrfsExtentSegment)
-    let mut extent_map: HashMap<(u64, u64), (u64, BtrfsExtentSegment)> = HashMap::new();
-
-    let has_live_vfs = if let Some(ldir) = live_dir_path {
+    let vfs_root_ino = live_dir_path.and_then(|ldir| {
         collect_real_live_vfs_tree(
             ldir,
             base_rel,
@@ -266,78 +249,101 @@ where
             &mut live_inos,
             stop_flag,
         )
+    });
+
+    // Resolve target directory inode: prefer live VFS inode (always exact on mounted Linux!),
+    // fall back to B-tree path walk (for offline disk images).
+    let target_dir_ino = if let Some(ino) = vfs_root_ino {
+        Some(ino)
+    } else if let Some((cur_fs_root, root_dirid)) = subvol_root_opt {
+        resolve_btrfs_dir_inode(&mut file, &sb, &chunks, cur_fs_root, root_dirid, rel_dir)
     } else {
-        false
+        None
     };
 
-    if has_live_vfs {
-        // Ensure target_dir_ino itself is mapped even if empty
-        target_dir_map
-            .entry(target_dir_ino)
-            .or_insert_with(|| base_rel.to_string());
-        // Stage 0 (Instant, < 10ms): Diff on-disk `cur_fs_root` against real live VFS!
-        // Any file still in on-disk `cur_fs_root` but missing from live VFS was JUST deleted
-        // (uncommitted transaction) and its data is 100% intact right now!
-        let mut queue: Vec<(u64, String, usize)> = vec![(target_dir_ino, base_rel.to_string(), 0)];
-        let mut visited_cur = HashSet::new();
-        while let Some((d_ino, d_rel, depth)) = queue.pop() {
-            if stop_flag.load(Ordering::Relaxed) || depth > 4 || !visited_cur.insert(d_ino) {
-                continue;
-            }
-            target_dir_map.entry(d_ino).or_insert_with(|| d_rel.clone());
-            let entries = list_dir_entries(&mut file, &sb, &chunks, cur_fs_root, d_ino);
-            for (c_ino, c_name, c_type, gen) in entries {
-                if c_type == 2 && c_name != "." && c_name != ".." {
-                    let sub_rel = if d_rel == "/" {
-                        format!("/{}", c_name)
-                    } else {
-                        format!("{}/{}", d_rel, c_name)
-                    };
-                    target_dir_map.entry(c_ino).or_insert_with(|| sub_rel.clone());
-                    queue.push((c_ino, sub_rel, depth + 1));
-                } else if c_type == 1 && !live_inos.contains(&c_ino) {
-                    let is_overwritten_ver = live_names.contains(&(d_ino, c_name.clone()));
-                    let disp_name = if is_overwritten_ver {
-                        format!("{} (prev gen {})", c_name, gen)
-                    } else {
-                        c_name
-                    };
-                    let key = (c_ino, disp_name);
-                    let update = deleted_map
-                        .get(&key)
-                        .map(|(_, prev_g)| gen > *prev_g)
-                        .unwrap_or(true);
-                    if update {
-                        deleted_map.insert(key, (d_rel.clone(), gen));
+    let Some(target_dir_ino) = target_dir_ino else {
+        return (results, diag);
+    };
+    diag.dir_resolved = true;
+    diag.target_dir_ino = target_dir_ino;
+    target_dir_map
+        .entry(target_dir_ino)
+        .or_insert_with(|| base_rel.to_string());
+
+    // Track deleted entries: (child_ino, name) -> (parent_rel, best_generation)
+    let mut deleted_map: HashMap<(u64, String), (String, u64)> = HashMap::new();
+    // Track inode metadata: ino -> (size, mtime_sec, generation)
+    let mut inode_meta: HashMap<u64, (u64, u64, u64)> = HashMap::new();
+    // Track extents: (ino, file_offset) -> (generation, BtrfsExtentSegment)
+    let mut extent_map: HashMap<(u64, u64), (u64, BtrfsExtentSegment)> = HashMap::new();
+
+    if let Some((cur_fs_root, _)) = subvol_root_opt {
+        if vfs_root_ino.is_some() {
+            // Stage 0 (Instant, < 10ms): Diff on-disk `cur_fs_root` against real live VFS!
+            // Any file still in on-disk `cur_fs_root` but missing from live VFS was JUST deleted
+            // (uncommitted transaction) and its data is 100% intact right now!
+            let mut queue: Vec<(u64, String, usize)> =
+                vec![(target_dir_ino, base_rel.to_string(), 0)];
+            let mut visited_cur = HashSet::new();
+            while let Some((d_ino, d_rel, depth)) = queue.pop() {
+                if stop_flag.load(Ordering::Relaxed) || depth > 4 || !visited_cur.insert(d_ino) {
+                    continue;
+                }
+                target_dir_map.entry(d_ino).or_insert_with(|| d_rel.clone());
+                let entries = list_dir_entries(&mut file, &sb, &chunks, cur_fs_root, d_ino);
+                for (c_ino, c_name, c_type, gen) in entries {
+                    if c_type == 2 && c_name != "." && c_name != ".." {
+                        let sub_rel = if d_rel == "/" {
+                            format!("/{}", c_name)
+                        } else {
+                            format!("{}/{}", d_rel, c_name)
+                        };
+                        target_dir_map.entry(c_ino).or_insert_with(|| sub_rel.clone());
+                        queue.push((c_ino, sub_rel, depth + 1));
+                    } else if c_type == 1 && !live_inos.contains(&c_ino) {
+                        let is_overwritten_ver = live_names.contains(&(d_ino, c_name.clone()));
+                        let disp_name = if is_overwritten_ver {
+                            format!("{} (prev gen {})", c_name, gen)
+                        } else {
+                            c_name
+                        };
+                        let key = (c_ino, disp_name);
+                        let update = deleted_map
+                            .get(&key)
+                            .map(|(_, prev_g)| gen > *prev_g)
+                            .unwrap_or(true);
+                        if update {
+                            deleted_map.insert(key, (d_rel.clone(), gen));
+                        }
                     }
                 }
             }
-        }
-        let cur_del_inos: HashSet<u64> = deleted_map.keys().map(|(ino, _)| *ino).collect();
-        for ino in cur_del_inos {
-            collect_inode_and_extents_from_tree(
+            let cur_del_inos: HashSet<u64> = deleted_map.keys().map(|(ino, _)| *ino).collect();
+            for ino in cur_del_inos {
+                collect_inode_and_extents_from_tree(
+                    &mut file,
+                    &sb,
+                    &chunks,
+                    cur_fs_root,
+                    ino,
+                    &mut inode_meta,
+                    &mut extent_map,
+                );
+            }
+        } else {
+            collect_live_dir_tree(
                 &mut file,
                 &sb,
                 &chunks,
                 cur_fs_root,
-                ino,
-                &mut inode_meta,
-                &mut extent_map,
+                target_dir_ino,
+                base_rel,
+                &mut target_dir_map,
+                &mut live_names,
+                &mut live_inos,
+                stop_flag,
             );
         }
-    } else {
-        collect_live_dir_tree(
-            &mut file,
-            &sb,
-            &chunks,
-            cur_fs_root,
-            target_dir_ino,
-            base_rel,
-            &mut target_dir_map,
-            &mut live_names,
-            &mut live_inos,
-            stop_flag,
-        );
     }
 
     // 5. Stage 1 (Instant): Inspect superblock backup_roots[0..4]
@@ -1006,6 +1012,7 @@ fn resolve_btrfs_dir_inode(
 
 /// Walk the live mounted directory via OS VFS (`read_dir` + `ino()`) so we know the EXACT
 /// current live files & inodes — even when Btrfs hasn't committed recent deletions to disk yet.
+/// Returns the root directory's inode number on Unix.
 fn collect_real_live_vfs_tree(
     live_root: &Path,
     base_rel: &str,
@@ -1013,13 +1020,11 @@ fn collect_real_live_vfs_tree(
     live_names: &mut HashSet<(u64, String)>,
     live_inos: &mut HashSet<u64>,
     stop_flag: &AtomicBool,
-) -> bool {
+) -> Option<u64> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let Ok(root_meta) = std::fs::metadata(live_root) else {
-            return false;
-        };
+        let root_meta = std::fs::metadata(live_root).ok()?;
         let root_ino = root_meta.ino();
         let mut queue: Vec<(std::path::PathBuf, u64, String, usize)> =
             vec![(live_root.to_path_buf(), root_ino, base_rel.to_string(), 0)];
@@ -1052,12 +1057,12 @@ fn collect_real_live_vfs_tree(
                 }
             }
         }
-        true
+        Some(root_ino)
     }
     #[cfg(not(unix))]
     {
         let _ = (live_root, base_rel, target_dir_map, live_names, live_inos, stop_flag);
-        false
+        None
     }
 }
 

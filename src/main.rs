@@ -134,10 +134,12 @@ fn run_cli_dir_verification(dir: &std::path::Path) {
         );
         if bdiag.is_btrfs {
             println!(
-                "Btrfs diag: subvol={} dir_resolved={} target_ino={} meta_chunks={} leaves={} backups={} deleted={}",
+                "Btrfs diag: subvol={} cur_fs_root=0x{:X} dir_resolved={} target_ino={} chunks={} meta_chunks={} leaves={} backups={} deleted={}",
                 bdiag.subvol_id,
+                bdiag.cur_fs_root,
                 bdiag.dir_resolved,
                 bdiag.target_dir_ino,
+                bdiag.total_chunks,
                 bdiag.metadata_chunks,
                 bdiag.metadata_leaves_scanned,
                 bdiag.backup_roots_checked,
