@@ -8,162 +8,94 @@ use crate::ui::pill_badge;
 use eframe::egui::{self, Align, Color32, Frame, Layout, RichText, Rounding, Stroke, Vec2};
 
 impl RescueDiskApp {
-    #[cfg(not(target_os = "macos"))]
-    pub(crate) fn render_desktop_menu_bar(
+    /// Sleek unified frameless header: drag-to-move, double-click maximize,
+    /// compact app menu, workspace tabs, status/settings, and custom vector
+    /// Minimize / Maximize / Close window controls.
+    pub(crate) fn render_unified_frameless_header(
         &mut self,
         ui: &mut egui::Ui,
         ctx: &egui::Context,
         pal: &Palette,
     ) {
         let lang = self.language;
-        egui::menu::bar(ui, |ui| {
-            ui.menu_button(tr(lang, "文件(F)", "File"), |ui| {
-                if ui
-                    .button(tr(lang, "打开磁盘镜像...", "Open Disk Image..."))
-                    .clicked()
-                {
-                    self.open_image_dialog();
-                    ui.close_menu();
-                }
-                if ui
-                    .button(tr(lang, "打开目录...", "Open Folder..."))
-                    .clicked()
-                {
-                    self.open_folder_dialog();
-                    ui.close_menu();
-                }
-                ui.separator();
-                if ui
-                    .button(tr(
-                        lang,
-                        "生成示例 FAT32 镜像...",
-                        "Generate Sample FAT32 Image...",
-                    ))
-                    .clicked()
-                {
-                    self.generate_sample_image();
-                    ui.close_menu();
-                }
-                ui.separator();
-                if ui
-                    .button(tr(lang, "恢复已勾选文件", "Recover Selected Files"))
-                    .clicked()
-                {
-                    self.recover_selected_files();
-                    ui.close_menu();
-                }
-            });
+        let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        let bar_rect = ui.max_rect();
 
-            ui.menu_button(tr(lang, "磁盘与分区(D)", "Disk & Partition"), |ui| {
-                if ui.button(tr(lang, "刷新磁盘列表", "Refresh Disks")).clicked() {
-                    self.disks = list_disks();
-                    if let Some(src) = self.selected_source.clone() {
-                        self.select_source(src);
-                    }
-                    ui.close_menu();
-                }
-                if ui
-                    .button(tr(lang, "开始恢复扫描", "Start Recovery Scan"))
-                    .clicked()
-                {
-                    self.start_scan(ctx);
-                    ui.close_menu();
-                }
-                ui.separator();
-                if ui
-                    .button(tr(lang, "搜索丢失分区", "Partition Recovery"))
-                    .clicked()
-                {
-                    self.active_tab = WorkspaceTab::PartitionRecovery;
-                    ui.close_menu();
-                }
-                if ui.button(tr(lang, "扇区十六进制编辑器", "Hex Editor")).clicked() {
-                    self.active_tab = WorkspaceTab::HexEditor;
-                    self.load_hex_sector(self.hex_current_sector);
-                    ui.close_menu();
-                }
-                if ui.button(tr(lang, "坏道检测", "Bad Sectors")).clicked() {
-                    self.active_tab = WorkspaceTab::SurfaceScan;
-                    ui.close_menu();
-                }
-            });
+        // Background drag / double-click-to-maximize interaction (lower layer, won't steal button clicks)
+        let title_resp = ui.interact(
+            bar_rect,
+            ui.id().with("frameless_title_drag"),
+            egui::Sense::click_and_drag(),
+        );
+        if title_resp.double_clicked() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
+        } else if title_resp.drag_started_by(egui::PointerButton::Primary) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
 
-            ui.menu_button(tr(lang, "视图与设置(V)", "View & Settings"), |ui| {
-                let th = match self.theme_mode {
-                    ThemeMode::Dark => tr(lang, "切换到浅色模式", "Switch to Light Mode"),
-                    ThemeMode::Light => tr(lang, "切换到深色模式", "Switch to Dark Mode"),
-                };
-                if ui.button(th).clicked() {
-                    self.theme_mode = match self.theme_mode {
-                        ThemeMode::Dark => ThemeMode::Light,
-                        ThemeMode::Light => ThemeMode::Dark,
-                    };
-                    apply_theme(ctx, self.theme_mode);
-                    ui.close_menu();
-                }
-                if ui
-                    .button(tr(
-                        lang,
-                        "切换语言 (中文 / English)",
-                        "Switch Language (中文 / English)",
-                    ))
-                    .clicked()
-                {
-                    self.language = self.language.toggle();
-                    ui.close_menu();
-                }
-                if ui
-                    .button(if self.show_preview_pane {
-                        tr(lang, "隐藏右侧预览面板", "Hide Preview Pane")
-                    } else {
-                        tr(lang, "显示右侧预览面板", "Show Preview Pane")
-                    })
-                    .clicked()
-                {
-                    self.show_preview_pane = !self.show_preview_pane;
-                    ui.close_menu();
-                }
-            });
-
-            ui.menu_button(tr(lang, "帮助(H)", "Help"), |ui| {
-                ui.label(
-                    RichText::new("RescueDisk — DiskGenius-Aligned Data Recovery")
-                        .strong()
-                        .color(pal.text_primary),
-                );
-                ui.label(
-                    RichText::new(format!(
-                        "{}: {}",
-                        tr(lang, "管理员 / Root 权限", "Root / Admin"),
-                        if self.has_root {
-                            tr(lang, "已获取", "Yes")
-                        } else {
-                            tr(lang, "未获取", "No")
-                        }
-                    ))
-                    .size(11.5)
-                    .color(pal.text_muted),
-                );
-            });
-        });
-    }
-
-    pub(crate) fn render_top_tab_and_settings_bar(
-        &mut self,
-        ui: &mut egui::Ui,
-        ctx: &egui::Context,
-        pal: &Palette,
-    ) {
-        let lang = self.language;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
 
+            // Compact vector shield/disk brand glyph + title
+            paint_brand_mark(ui, pal.primary);
             ui.label(
                 RichText::new("RescueDisk")
-                    .size(14.5)
+                    .size(13.5)
                     .strong()
                     .color(pal.text_primary),
             );
+
+            #[cfg(not(target_os = "macos"))]
+            {
+                ui.menu_button(
+                    RichText::new(tr(lang, "菜单", "Menu"))
+                        .size(12.0)
+                        .color(pal.text_muted),
+                    |ui| {
+                        if ui
+                            .button(tr(lang, "打开磁盘镜像...", "Open Disk Image..."))
+                            .clicked()
+                        {
+                            self.open_image_dialog();
+                            ui.close_menu();
+                        }
+                        if ui
+                            .button(tr(lang, "打开目录...", "Open Folder..."))
+                            .clicked()
+                        {
+                            self.open_folder_dialog();
+                            ui.close_menu();
+                        }
+                        if ui
+                            .button(tr(
+                                lang,
+                                "生成示例 FAT32 镜像...",
+                                "Generate Sample FAT32 Image...",
+                            ))
+                            .clicked()
+                        {
+                            self.generate_sample_image();
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui.button(tr(lang, "刷新磁盘列表", "Refresh Disks")).clicked() {
+                            self.disks = list_disks();
+                            if let Some(src) = self.selected_source.clone() {
+                                self.select_source(src);
+                            }
+                            ui.close_menu();
+                        }
+                        if ui
+                            .button(tr(lang, "恢复已勾选文件", "Recover Selected Files"))
+                            .clicked()
+                        {
+                            self.recover_selected_files();
+                            ui.close_menu();
+                        }
+                    },
+                );
+            }
+
             ui.separator();
 
             for (tab, zh, en) in [
@@ -176,7 +108,7 @@ impl RescueDiskApp {
                 let active = self.active_tab == tab;
                 let btn = egui::Button::new(
                     RichText::new(tr(lang, zh, en))
-                        .size(12.5)
+                        .size(12.0)
                         .strong()
                         .color(if active { Color32::WHITE } else { pal.text_primary }),
                 )
@@ -197,15 +129,33 @@ impl RescueDiskApp {
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button(self.language.switch_label()).clicked() {
+                // Custom vector window controls: Close, Maximize/Restore, Minimize
+                if window_ctrl_button(ui, WinCtrlKind::Close, pal).clicked() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                let max_kind = if is_maximized {
+                    WinCtrlKind::Restore
+                } else {
+                    WinCtrlKind::Maximize
+                };
+                if window_ctrl_button(ui, max_kind, pal).clicked() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
+                }
+                if window_ctrl_button(ui, WinCtrlKind::Minimize, pal).clicked() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                }
+
+                ui.separator();
+
+                if ui.small_button(self.language.switch_label()).clicked() {
                     self.language = self.language.toggle();
                 }
 
                 let theme_label = match self.theme_mode {
-                    ThemeMode::Dark => tr(lang, "浅色模式", "Light"),
-                    ThemeMode::Light => tr(lang, "深色模式", "Dark"),
+                    ThemeMode::Dark => tr(lang, "浅色", "Light"),
+                    ThemeMode::Light => tr(lang, "深色", "Dark"),
                 };
-                if ui.button(theme_label).clicked() {
+                if ui.small_button(theme_label).clicked() {
                     self.theme_mode = match self.theme_mode {
                         ThemeMode::Dark => ThemeMode::Light,
                         ThemeMode::Light => ThemeMode::Dark,
@@ -218,20 +168,8 @@ impl RescueDiskApp {
                 } else {
                     tr(lang, "预览: 关", "Preview: Off")
                 };
-                if ui.button(pv_text).clicked() {
+                if ui.small_button(pv_text).clicked() {
                     self.show_preview_pane = !self.show_preview_pane;
-                }
-
-                if ui
-                    .button(tr(lang, "示例镜像", "Sample .img"))
-                    .on_hover_text(tr(
-                        lang,
-                        "生成 2 MB 示例 FAT32 镜像用于测试恢复功能",
-                        "Generate a 2 MB sample FAT32 image with deleted files",
-                    ))
-                    .clicked()
-                {
-                    self.generate_sample_image();
                 }
 
                 #[cfg(target_os = "macos")]
@@ -241,7 +179,7 @@ impl RescueDiskApp {
                             .add(
                                 egui::Button::new(
                                     RichText::new(tr(lang, "授予磁盘权限", "Grant FDA"))
-                                        .size(11.5)
+                                        .size(11.0)
                                         .color(Color32::BLACK),
                                 )
                                 .fill(pal.warning),
@@ -260,7 +198,7 @@ impl RescueDiskApp {
                     } else {
                         pill_badge(
                             ui,
-                            tr(lang, "无 Root 权限", "No Root"),
+                            tr(lang, "无 Root", "No Root"),
                             pal.warning,
                             Color32::BLACK,
                         );
@@ -411,4 +349,71 @@ impl RescueDiskApp {
                 });
             });
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WinCtrlKind {
+    Minimize,
+    Maximize,
+    Restore,
+    Close,
+}
+
+fn paint_brand_mark(ui: &mut egui::Ui, accent: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(18.0, 18.0), egui::Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, Rounding::same(5.0), accent);
+    let c = rect.center();
+    p.circle_stroke(c, 4.5, Stroke::new(1.6_f32, Color32::WHITE));
+    p.circle_filled(c, 1.4, Color32::WHITE);
+}
+
+fn window_ctrl_button(ui: &mut egui::Ui, kind: WinCtrlKind, pal: &Palette) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(30.0, 24.0), egui::Sense::click());
+    let hovered = resp.hovered();
+    let bg = if hovered {
+        if kind == WinCtrlKind::Close {
+            pal.danger
+        } else {
+            pal.bg_card_hover
+        }
+    } else {
+        Color32::TRANSPARENT
+    };
+    let fg = if hovered && kind == WinCtrlKind::Close {
+        Color32::WHITE
+    } else {
+        pal.text_primary
+    };
+    let p = ui.painter();
+    p.rect_filled(rect, Rounding::same(5.0), bg);
+    let c = rect.center();
+    let stroke = Stroke::new(1.4_f32, fg);
+    match kind {
+        WinCtrlKind::Minimize => {
+            p.line_segment([egui::pos2(c.x - 5.0, c.y), egui::pos2(c.x + 5.0, c.y)], stroke);
+        }
+        WinCtrlKind::Maximize => {
+            let box_r = egui::Rect::from_center_size(c, Vec2::new(9.0, 9.0));
+            p.rect_stroke(box_r, Rounding::same(1.5), stroke);
+        }
+        WinCtrlKind::Restore => {
+            let back = egui::Rect::from_center_size(egui::pos2(c.x + 1.5, c.y - 1.5), Vec2::new(7.5, 7.5));
+            let front = egui::Rect::from_center_size(egui::pos2(c.x - 1.5, c.y + 1.5), Vec2::new(7.5, 7.5));
+            p.rect_stroke(back, Rounding::same(1.0), stroke);
+            p.rect_filled(front, Rounding::same(1.0), if hovered { bg } else { pal.bg_sidebar });
+            p.rect_stroke(front, Rounding::same(1.0), stroke);
+        }
+        WinCtrlKind::Close => {
+            p.line_segment(
+                [egui::pos2(c.x - 4.5, c.y - 4.5), egui::pos2(c.x + 4.5, c.y + 4.5)],
+                stroke,
+            );
+            p.line_segment(
+                [egui::pos2(c.x + 4.5, c.y - 4.5), egui::pos2(c.x - 4.5, c.y + 4.5)],
+                stroke,
+            );
+        }
+    }
+    resp
 }

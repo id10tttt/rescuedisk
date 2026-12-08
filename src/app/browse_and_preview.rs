@@ -646,6 +646,7 @@ impl RescueDiskApp {
                                             let int_col = match item.integrity {
                                                 Integrity::Good => pal.accent_recover,
                                                 Integrity::Partial => pal.warning,
+                                                Integrity::Overwritten => pal.danger,
                                                 Integrity::Unknown => pal.text_muted,
                                             };
                                             ui.label(
@@ -741,6 +742,7 @@ impl RescueDiskApp {
             let int_col = match item.integrity {
                 Integrity::Good => pal.accent_recover,
                 Integrity::Partial => pal.warning,
+                Integrity::Overwritten => pal.danger,
                 Integrity::Unknown => pal.text_muted,
             };
             pill_badge(

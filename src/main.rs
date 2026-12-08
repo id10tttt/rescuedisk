@@ -42,6 +42,7 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("RescueDisk — Disk Partition & Data Recovery")
+            .with_decorations(false)
             .with_inner_size([1420.0, 880.0])
             .with_min_inner_size([1024.0, 680.0]),
         ..Default::default()
@@ -1158,7 +1159,24 @@ NAME="sdb1" PATH="/dev/sdb1" SIZE="32000000000" FSTYPE="vfat" MOUNTPOINT="/media
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].name, "secret_btrfs.txt");
         assert_eq!(found[0].original_path, "/jx/Documents/secret_btrfs.txt");
+        assert_eq!(found[0].integrity, model::Integrity::Good);
         let recovered_bytes = read_preview_bytes(&found[0], 256).unwrap();
         assert_eq!(&recovered_bytes, payload);
+
+        // Now simulate NVMe TRIM / multi-overwrite wiping the DATA extent at 0x60000 to zeros:
+        // The deleted file should STILL be detected in Btrfs metadata and clearly marked Overwritten!
+        img[0x60000..0x60000 + compressed.len()].fill(0);
+        std::fs::write(&img_path, &img).unwrap();
+        let (found_wiped, _) = btrfs::scan_btrfs_directory_deleted_with_diag(
+            &img_path,
+            None,
+            "/jx/Documents",
+            Some(256),
+            1,
+            &stop,
+            |_| {},
+        );
+        assert_eq!(found_wiped.len(), 1);
+        assert_eq!(found_wiped[0].integrity, model::Integrity::Overwritten);
     }
 }

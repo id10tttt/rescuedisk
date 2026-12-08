@@ -277,8 +277,25 @@ where
             for (d_ino, d_rel) in dir_inos {
                 let entries = list_dir_entries(&mut file, &sb, &chunks, hist_fs_root, d_ino);
                 for (c_ino, c_name, c_type, gen) in entries {
-                    if c_type == 1 && !live_names.contains(&(d_ino, c_name.clone())) {
-                        let key = (c_ino, c_name);
+                    if c_type == 2
+                        && c_name != "."
+                        && c_name != ".."
+                        && !target_dir_map.contains_key(&c_ino)
+                    {
+                        let sub_rel = if d_rel == "/" {
+                            format!("/{}", c_name)
+                        } else {
+                            format!("{}/{}", d_rel, c_name)
+                        };
+                        target_dir_map.insert(c_ino, sub_rel);
+                    } else if c_type == 1 && !live_inos.contains(&c_ino) {
+                        let is_overwritten_ver = live_names.contains(&(d_ino, c_name.clone()));
+                        let disp_name = if is_overwritten_ver {
+                            format!("{} (prev gen {})", c_name, gen)
+                        } else {
+                            c_name
+                        };
+                        let key = (c_ino, disp_name);
                         let update = deleted_map
                             .get(&key)
                             .map(|(_, prev_g)| gen > *prev_g)
@@ -375,8 +392,9 @@ where
                                     leaf,
                                     nritems,
                                     gen,
-                                    &target_dir_map,
+                                    &mut target_dir_map,
                                     &live_names,
+                                    &live_inos,
                                     &mut deleted_map,
                                 );
                             }
@@ -385,6 +403,49 @@ where
                     pos += nodesize;
                 }
                 off_in_chunk += to_read_aligned as u64;
+            }
+        }
+
+        // Pass 1b: If deleted subdirectories were discovered during Pass 1, scan leaves
+        // overlapping those deleted subdirectories to recover files inside deleted folders!
+        if !stop_flag.load(Ordering::Relaxed) {
+            let deleted_subdirs: Vec<u64> = target_dir_map
+                .keys()
+                .copied()
+                .filter(|d| !live_inos.contains(d) && *d != target_dir_ino)
+                .collect();
+            if !deleted_subdirs.is_empty() {
+                let mut leaf_buf = vec![0u8; nodesize];
+                for &(phys_off, first_obj, last_obj) in &leaf_index {
+                    if stop_flag.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if !deleted_subdirs
+                        .iter()
+                        .any(|&d| d >= first_obj && d <= last_obj)
+                    {
+                        continue;
+                    }
+                    if file.seek(SeekFrom::Start(phys_off)).is_err()
+                        || file.read_exact(&mut leaf_buf).is_err()
+                    {
+                        continue;
+                    }
+                    let nritems =
+                        u32::from_le_bytes(leaf_buf[0x60..0x64].try_into().unwrap_or([0; 4]))
+                            as usize;
+                    let gen =
+                        u64::from_le_bytes(leaf_buf[0x50..0x58].try_into().unwrap_or([0; 8]));
+                    extract_deleted_dir_entries_from_leaf(
+                        &leaf_buf,
+                        nritems,
+                        gen,
+                        &mut target_dir_map,
+                        &live_names,
+                        &live_inos,
+                        &mut deleted_map,
+                    );
+                }
             }
         }
 
@@ -462,32 +523,50 @@ where
                 .max()
                 .unwrap_or(0)
         };
+        let ext = Path::new(name.split(" (prev gen ").next().unwrap_or(&name))
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_lowercase();
 
-        if computed_size == 0 || segs.is_empty() {
-            continue;
-        }
+        let (integrity, overwrite_note, location) = if segs.is_empty() {
+            (
+                Integrity::Overwritten,
+                "Extents overwritten/reused (metadata only)".to_string(),
+                DataLocation::ResidentBytes(Vec::new()),
+            )
+        } else {
+            let (integ, note) = verify_btrfs_extents_integrity(&mut file, &segs, &ext);
+            (
+                integ,
+                note,
+                DataLocation::BtrfsExtents {
+                    source_path: dev_path.to_path_buf(),
+                    segments: segs.clone(),
+                    exact_size: computed_size,
+                },
+            )
+        };
 
         let first_off = segs
             .iter()
             .find(|s| s.disk_offset > 0)
             .map(|s| s.disk_offset)
             .unwrap_or(0);
-        let ext = Path::new(&name)
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_lowercase();
         let orig_path = if parent_rel == "/" {
             format!("/{}", name)
         } else {
             format!("{}/{}", parent_rel, name)
         };
-        let comp_tag = match segs[0].compression {
-            1 => "zlib",
-            2 => "lzo",
-            3 => "zstd",
-            _ => "raw",
-        };
+        let comp_tag = segs
+            .first()
+            .map(|s| match s.compression {
+                1 => "zlib",
+                2 => "lzo",
+                3 => "zstd",
+                _ => "raw",
+            })
+            .unwrap_or("none");
         let mtime_str = if mtime_sec > 0 {
             Some(format_unix_timestamp(mtime_sec))
         } else {
@@ -502,18 +581,14 @@ where
             size: computed_size,
             offset: first_off,
             method: RecoveryMethod::DeletedBtrfs,
-            integrity: Integrity::Good,
+            integrity,
             modified_time: mtime_str,
             signature_info: format!(
-                "Btrfs CoW (subvol {}, ino #{}, gen {}, {})",
-                subvol_id, ino, gen, comp_tag
+                "Btrfs CoW (subvol {}, ino #{}, gen {}, {}) • {}",
+                subvol_id, ino, gen, comp_tag, overwrite_note
             ),
             original_path: orig_path,
-            location: DataLocation::BtrfsExtents {
-                source_path: dev_path.to_path_buf(),
-                segments: segs,
-                exact_size: computed_size,
-            },
+            location,
             selected: false,
         };
         next_id += 1;
@@ -909,10 +984,12 @@ fn extract_deleted_dir_entries_from_leaf(
     leaf: &[u8],
     nritems: usize,
     gen: u64,
-    target_dir_map: &HashMap<u64, String>,
+    target_dir_map: &mut HashMap<u64, String>,
     live_names: &HashSet<(u64, String)>,
+    live_inos: &HashSet<u64>,
     deleted_map: &mut HashMap<(u64, String), (String, u64)>,
 ) {
+    let mut new_subdirs: Vec<(u64, String)> = Vec::new();
     for i in 0..nritems {
         let off = BTRFS_HEADER_SIZE + i * BTRFS_ITEM_SIZE;
         if off + BTRFS_ITEM_SIZE > leaf.len() {
@@ -922,7 +999,7 @@ fn extract_deleted_dir_entries_from_leaf(
         if k.ty != BTRFS_DIR_INDEX_KEY && k.ty != BTRFS_DIR_ITEM_KEY {
             continue;
         }
-        let Some(parent_rel) = target_dir_map.get(&k.objectid) else {
+        let Some(parent_rel) = target_dir_map.get(&k.objectid).cloned() else {
             continue;
         };
         let data_off = BTRFS_HEADER_SIZE
@@ -933,8 +1010,25 @@ fn extract_deleted_dir_entries_from_leaf(
             continue;
         }
         for (c_ino, c_name, c_type) in parse_dir_items(&leaf[data_off..data_off + data_sz]) {
-            if c_type == 1 && !live_names.contains(&(k.objectid, c_name.clone())) {
-                let key = (c_ino, c_name);
+            if c_type == 2
+                && c_name != "."
+                && c_name != ".."
+                && !target_dir_map.contains_key(&c_ino)
+            {
+                let sub_rel = if parent_rel == "/" {
+                    format!("/{}", c_name)
+                } else {
+                    format!("{}/{}", parent_rel, c_name)
+                };
+                new_subdirs.push((c_ino, sub_rel));
+            } else if c_type == 1 && !live_inos.contains(&c_ino) {
+                let is_overwritten_ver = live_names.contains(&(k.objectid, c_name.clone()));
+                let disp_name = if is_overwritten_ver {
+                    format!("{} (prev gen {})", c_name, gen)
+                } else {
+                    c_name
+                };
+                let key = (c_ino, disp_name);
                 let update = deleted_map
                     .get(&key)
                     .map(|(_, prev_g)| gen > *prev_g)
@@ -944,6 +1038,122 @@ fn extract_deleted_dir_entries_from_leaf(
                 }
             }
         }
+    }
+    for (sub_ino, sub_rel) in new_subdirs {
+        target_dir_map.entry(sub_ino).or_insert(sub_rel);
+    }
+}
+
+/// Verify each Btrfs extent for multi-overwrite / TRIM damage (zeroed blocks, corrupt zstd/zlib
+/// stream, or overwritten magic header on the first extent) and return an accurate Integrity class.
+fn verify_btrfs_extents_integrity(
+    file: &mut File,
+    segs: &[BtrfsExtentSegment],
+    ext: &str,
+) -> (Integrity, String) {
+    let mut total_checked = 0usize;
+    let mut intact = 0usize;
+    let mut trimmed_or_zeroed = 0usize;
+    let mut corrupt_comp = 0usize;
+
+    for (idx, seg) in segs.iter().take(16).enumerate() {
+        if seg.inline_data.is_none() && seg.disk_offset == 0 {
+            continue; // sparse hole
+        }
+        total_checked += 1;
+        let raw = if let Some(inline) = &seg.inline_data {
+            inline.clone()
+        } else {
+            let to_read = (seg.disk_len as usize).min(256 * 1024);
+            let mut buf = vec![0u8; to_read];
+            if file.seek(SeekFrom::Start(seg.disk_offset)).is_err() {
+                continue;
+            }
+            let n = file.read(&mut buf).unwrap_or(0);
+            buf.truncate(n);
+            buf
+        };
+
+        if raw.is_empty() || raw.iter().all(|&b| b == 0) {
+            trimmed_or_zeroed += 1;
+            continue;
+        }
+
+        // Verify decompression if compressed (zlib=1, zstd=3)
+        let decoded = match seg.compression {
+            1 => {
+                let mut dec = flate2::read::ZlibDecoder::new(raw.as_slice());
+                let mut out = Vec::new();
+                if dec.read_to_end(&mut out).is_ok() && !out.is_empty() {
+                    out
+                } else {
+                    corrupt_comp += 1;
+                    continue;
+                }
+            }
+            3 => {
+                if let Ok(mut dec) = ruzstd::StreamingDecoder::new(raw.as_slice()) {
+                    let mut out = Vec::new();
+                    if dec.read_to_end(&mut out).is_ok() && !out.is_empty() {
+                        out
+                    } else {
+                        corrupt_comp += 1;
+                        continue;
+                    }
+                } else {
+                    corrupt_comp += 1;
+                    continue;
+                }
+            }
+            _ => raw,
+        };
+
+        // On extent 0, verify file header magic for known formats so overwritten clusters are flagged
+        if idx == 0 {
+            let start = (seg.extent_offset as usize).min(decoded.len());
+            let h = &decoded[start..decoded.len().min(start + 32)];
+            let hdr_ok = match ext {
+                "png" => h.starts_with(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]),
+                "jpg" | "jpeg" => h.len() >= 3 && h[0] == 0xFF && h[1] == 0xD8 && h[2] == 0xFF,
+                "pdf" => h.starts_with(b"%PDF-"),
+                "zip" | "docx" | "xlsx" | "pptx" => h.starts_with(&[0x50, 0x4B, 0x03, 0x04]),
+                "gif" => h.starts_with(b"GIF87a") || h.starts_with(b"GIF89a"),
+                _ => !h.is_empty(),
+            };
+            if !hdr_ok {
+                corrupt_comp += 1;
+                continue;
+            }
+        }
+
+        intact += 1;
+    }
+
+    if total_checked == 0 {
+        return (Integrity::Unknown, "Sparse/empty".to_string());
+    }
+    if intact == total_checked {
+        (Integrity::Good, format!("{}/{} extents intact", intact, total_checked))
+    } else if intact > 0 {
+        (
+            Integrity::Partial,
+            format!(
+                "{}/{} extents intact ({} overwritten/trimmed)",
+                intact,
+                total_checked,
+                trimmed_or_zeroed + corrupt_comp
+            ),
+        )
+    } else if trimmed_or_zeroed == total_checked {
+        (
+            Integrity::Overwritten,
+            "All extents zeroed (SSD TRIM / wiped)".to_string(),
+        )
+    } else {
+        (
+            Integrity::Overwritten,
+            "Overwritten by newer writes (header/stream mismatch)".to_string(),
+        )
     }
 }
 

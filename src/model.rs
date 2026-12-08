@@ -77,6 +77,7 @@ impl RecoveryMethod {
 pub enum Integrity {
     Good,
     Partial,
+    Overwritten,
     Unknown,
 }
 
@@ -86,6 +87,7 @@ impl Integrity {
         match self {
             Integrity::Good => "Good",
             Integrity::Partial => "Partial",
+            Integrity::Overwritten => "Overwritten",
             Integrity::Unknown => "Unknown",
         }
     }

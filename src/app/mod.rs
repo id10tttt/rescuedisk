@@ -418,37 +418,28 @@ impl eframe::App for RescueDiskApp {
         }
         self.was_focused = is_focused;
 
-        #[cfg(not(target_os = "macos"))]
-        egui::TopBottomPanel::top("win_linux_menu_bar")
-            .min_height(28.0)
-            .frame(
-                Frame::none()
-                    .fill(pal.bg_sidebar)
-                    .inner_margin(egui::Margin::symmetric(10.0, 4.0))
-                    .stroke(Stroke::new(1.0_f32, pal.border)),
-            )
-            .show(ctx, |ui| {
-                self.render_desktop_menu_bar(ui, ctx, &pal);
-            });
+        // Custom frameless window resize handles (all 8 edges/corners) when not maximized
+        handle_frameless_window_resize(ctx);
 
-        egui::TopBottomPanel::top("dg_top_tabs")
-            .min_height(36.0)
+        // Unified compact frameless titlebar + tabs + window controls (no thick OS forehead!)
+        egui::TopBottomPanel::top("dg_unified_titlebar")
+            .min_height(40.0)
             .frame(
                 Frame::none()
                     .fill(pal.bg_sidebar)
-                    .inner_margin(egui::Margin::symmetric(12.0, 6.0))
+                    .inner_margin(egui::Margin::symmetric(10.0, 5.0))
                     .stroke(Stroke::new(1.0_f32, pal.border)),
             )
             .show(ctx, |ui| {
-                self.render_top_tab_and_settings_bar(ui, ctx, &pal);
+                self.render_unified_frameless_header(ui, ctx, &pal);
             });
 
         egui::TopBottomPanel::top("dg_toolbar")
-            .min_height(38.0)
+            .min_height(34.0)
             .frame(
                 Frame::none()
                     .fill(pal.bg_canvas)
-                    .inner_margin(egui::Margin::symmetric(12.0, 6.0))
+                    .inner_margin(egui::Margin::symmetric(12.0, 4.0))
                     .stroke(Stroke::new(1.0_f32, pal.border)),
             )
             .show(ctx, |ui| {
@@ -494,5 +485,68 @@ impl eframe::App for RescueDiskApp {
             .show(ctx, |ui| {
                 self.render_center_workbench(ui, ctx, &pal);
             });
+    }
+}
+
+/// Custom 8-direction edge & corner resize handles for frameless windows (`.with_decorations(false)`).
+fn handle_frameless_window_resize(ctx: &egui::Context) {
+    let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+    if is_maximized {
+        return;
+    }
+    let screen = ctx.screen_rect();
+    let edge = 6.0_f32;
+    let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else {
+        return;
+    };
+
+    let near_left = pos.x <= screen.left() + edge;
+    let near_right = pos.x >= screen.right() - edge;
+    let near_top = pos.y <= screen.top() + edge;
+    let near_bottom = pos.y >= screen.bottom() - edge;
+
+    let (dir, cursor) = match (near_left, near_right, near_top, near_bottom) {
+        (true, _, true, _) => (
+            Some(egui::ResizeDirection::NorthWest),
+            Some(egui::CursorIcon::ResizeNwSe),
+        ),
+        (_, true, true, _) => (
+            Some(egui::ResizeDirection::NorthEast),
+            Some(egui::CursorIcon::ResizeNeSw),
+        ),
+        (true, _, _, true) => (
+            Some(egui::ResizeDirection::SouthWest),
+            Some(egui::CursorIcon::ResizeNeSw),
+        ),
+        (_, true, _, true) => (
+            Some(egui::ResizeDirection::SouthEast),
+            Some(egui::CursorIcon::ResizeNwSe),
+        ),
+        (true, _, _, _) => (
+            Some(egui::ResizeDirection::West),
+            Some(egui::CursorIcon::ResizeHorizontal),
+        ),
+        (_, true, _, _) => (
+            Some(egui::ResizeDirection::East),
+            Some(egui::CursorIcon::ResizeHorizontal),
+        ),
+        (_, _, true, _) => (
+            Some(egui::ResizeDirection::North),
+            Some(egui::CursorIcon::ResizeVertical),
+        ),
+        (_, _, _, true) => (
+            Some(egui::ResizeDirection::South),
+            Some(egui::CursorIcon::ResizeVertical),
+        ),
+        _ => (None, None),
+    };
+
+    if let Some(c) = cursor {
+        ctx.set_cursor_icon(c);
+    }
+    if let Some(d) = dir {
+        if ctx.input(|i| i.pointer.primary_pressed()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(d));
+        }
     }
 }

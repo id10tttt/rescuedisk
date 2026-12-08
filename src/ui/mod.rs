@@ -69,6 +69,7 @@ pub fn integrity_label(i: Integrity, lang: Language) -> &'static str {
     match i {
         Integrity::Good => tr(lang, "完整", "Good"),
         Integrity::Partial => tr(lang, "部分覆盖", "Partial"),
+        Integrity::Overwritten => tr(lang, "已覆盖 / TRIM", "Overwritten"),
         Integrity::Unknown => tr(lang, "未知", "Unknown"),
     }
 }
