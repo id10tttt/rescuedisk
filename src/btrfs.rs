@@ -84,11 +84,16 @@ impl ChunkMap {
     }
 
     fn metadata_chunks(&self) -> Vec<ChunkEntry> {
-        self.entries
+        let mut out: Vec<ChunkEntry> = self
+            .entries
             .iter()
             .filter(|e| (e.chunk_type & BTRFS_BLOCK_GROUP_METADATA) != 0)
             .cloned()
-            .collect()
+            .collect();
+        // Scan newest (highest logical address) metadata chunks first so recently
+        // deleted files are discovered immediately instead of hitting the cap on old chunks.
+        out.sort_by(|a, b| b.logical.cmp(&a.logical));
+        out
     }
 }
 
@@ -309,8 +314,9 @@ where
         let nodesize = sb.nodesize;
         let read_chunk_bytes = (2 * 1024 * 1024 / nodesize).max(1) * nodesize;
         let mut buf = vec![0u8; read_chunk_bytes];
-        const MAX_META_SCAN_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GB cap
         let mut total_meta_read = 0u64;
+        // Scan up to 16 GB of metadata chunks (newest first) so large 1 TB+ volumes are covered.
+        const MAX_META_SCAN_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 
         for mc in &meta_chunks {
             if stop_flag.load(Ordering::Relaxed) || total_meta_read >= MAX_META_SCAN_BYTES {
