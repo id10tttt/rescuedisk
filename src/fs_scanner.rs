@@ -1504,6 +1504,7 @@ pub struct Ext4ScanDiagnostics {
 /// 3. Scanning unallocated (free) blocks in the target directory & unlinked inodes' block groups via
 ///    the ext4 block allocation bitmap, recovering `rm`-deleted files even when the inode was zeroed
 ///    and rotated out of the journal.
+#[allow(dead_code)]
 pub fn scan_ext4_directory_deleted<F>(
     dev_path: &Path,
     rel_dir: &str,

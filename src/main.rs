@@ -145,11 +145,29 @@ fn run_cli_dir_verification(dir: &std::path::Path) {
             );
             for f in btrfs_items.iter().take(40) {
                 println!(
-                    "  [BTRFS] {} ({} bytes) path={} | {}",
-                    f.name, f.size, f.original_path, f.signature_info
+                    "  [BTRFS/{:?}] {} ({} bytes) path={} | {}",
+                    f.integrity, f.name, f.size, f.original_path, f.signature_info
                 );
             }
-            println!("Total Btrfs recovered items: {}", btrfs_items.len());
+            let good = btrfs_items
+                .iter()
+                .filter(|f| f.integrity == model::Integrity::Good)
+                .count();
+            let partial = btrfs_items
+                .iter()
+                .filter(|f| f.integrity == model::Integrity::Partial)
+                .count();
+            let overwritten = btrfs_items
+                .iter()
+                .filter(|f| f.integrity == model::Integrity::Overwritten)
+                .count();
+            println!(
+                "Total Btrfs recovered items: {} (Good={}, Partial={}, Overwritten/TRIM={})",
+                btrfs_items.len(),
+                good,
+                partial,
+                overwritten
+            );
         } else {
             let (ext_items, ediag) = fs_scanner::scan_ext4_directory_deleted_with_diag(
                 &dev_path,
